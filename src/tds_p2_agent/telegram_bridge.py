@@ -131,16 +131,28 @@ class TelegramBridge:
         )
 
     async def _resolve_group(self) -> Any:
-        if self.settings.p2_group_id is not None:
-            return await self.client.get_entity(self.settings.p2_group_id)
-
+        target_id = self.settings.p2_group_id
         target_title = self.settings.p2_group_title.casefold()
-        async for dialog in self.client.iter_dialogs():
-            if dialog.is_group and (dialog.title or "").strip().casefold() == target_title:
-                return dialog.entity
-        async for dialog in self.client.iter_dialogs():
-            if dialog.is_group and target_title in (dialog.title or "").casefold():
-                return dialog.entity
+
+        # Populate Telethon's entity cache via iter_dialogs() (needed for fresh StringSession on cloud).
+        dialogs = [d async for d in self.client.iter_dialogs()]
+
+        if target_id is not None:
+            for d in dialogs:
+                ent_id = getattr(d.entity, "id", None)
+                if d.id == target_id or ent_id == abs(target_id):
+                    return d.entity
+            try:
+                return await self.client.get_entity(target_id)
+            except Exception as exc:
+                logger.warning("Could not resolve P2_GROUP_ID=%s (%s); falling back to title", target_id, exc)
+
+        for d in dialogs:
+            if d.is_group and (d.title or "").strip().casefold() == target_title:
+                return d.entity
+        for d in dialogs:
+            if d.is_group and target_title in (d.title or "").casefold():
+                return d.entity
         return None
 
     def _resolve_target(self, target: str) -> Any:
