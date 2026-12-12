@@ -1,0 +1,15 @@
+[Unit]
+Description=TDS 2026-09 Project 2 Autonomous Telegram Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tds-p2-agent
+EnvironmentFile=/opt/tds-p2-agent/.env
+ExecStart=/usr/local/bin/uv run tds-agent
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

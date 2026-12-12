@@ -1,0 +1,10 @@
+.env
+*.session
+*.session-journal
+data/
+workspace/
+logs/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
