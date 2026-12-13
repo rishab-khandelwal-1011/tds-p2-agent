@@ -255,10 +255,11 @@ async def test_poll_games_menu_clicks_refresh_in_place(tmp_path: Path) -> None:
     sent_texts: list[str] = []
 
     class FakeBotMsg:
-        def __init__(self, msg_id: int, text: str, buttons: list[list[Any]]) -> None:
+        def __init__(self, msg_id: int, text: str, buttons: list[list[Any]], sender: Any = None, out: bool = False) -> None:
             self.id = msg_id
             self.date = None
-            self.sender = SimpleNamespace(first_name="TDS IITM", last_name="", username="tdsiitmbot", bot=True, id=99)
+            self.out = out
+            self.sender = sender
             self.reply_to = None
             self.raw_text = text
             self.entities = None

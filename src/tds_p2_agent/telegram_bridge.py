@@ -269,14 +269,14 @@ class TelegramBridge:
 
         for label in ("Refresh games", "Back to games"):
             for msg in recent_raw:
-                if not getattr(getattr(msg, "sender", None), "bot", False):
+                if getattr(msg, "out", False):
                     continue
                 found = _find_button(getattr(msg, "buttons", None), label)
                 if found is None:
                     continue
                 pos, matched = found
                 try:
-                    logger.debug("Refreshing games menu via '%s' button on msg %d", matched, msg.id)
+                    logger.info("Clicking '%s' in-place on msg %d", matched, msg.id)
                     await msg.click(pos[0], pos[1])
                     await asyncio.sleep(2.5)
                     updated = await self.client.get_messages(bot, ids=msg.id)
