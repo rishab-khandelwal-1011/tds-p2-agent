@@ -281,7 +281,9 @@ class TelegramBridge:
                     await asyncio.sleep(2.5)
                     updated = await self.client.get_messages(bot, ids=msg.id)
                     if updated is not None:
-                        return [format_telethon_message(updated).to_dict()]
+                        item = format_telethon_message(updated).to_dict()
+                        item["sender_is_bot"] = True
+                        return [item]
                 except Exception as exc:
                     logger.warning("In-place '%s' click failed on msg %d (%s); falling back.", matched, msg.id, exc)
                 break
