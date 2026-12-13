@@ -107,6 +107,20 @@ def format_telethon_message(msg: Message) -> FormattedMessage:
     )
 
 
+def _find_button(buttons: Any, button_text: str) -> tuple[tuple[int, int], str] | None:
+    """Locate an inline button position by exact (then substring) case-insensitive text."""
+    if not buttons:
+        return None
+    wanted = button_text.strip().casefold()
+    for exact in (True, False):
+        for r_idx, row in enumerate(buttons):
+            for c_idx, btn in enumerate(row):
+                label = (getattr(btn, "text", "") or "").strip()
+                if (label.casefold() == wanted) if exact else (wanted in label.casefold()):
+                    return (r_idx, c_idx), label
+    return None
+
+
 class TelegramBridge:
     """High-level interface for interacting with @tdsiitmbot and the P2 group."""
 
@@ -211,33 +225,11 @@ class TelegramBridge:
         if not msg.buttons:
             raise ValueError(f"Message {message_id} has no inline buttons")
 
-        wanted = button_text.strip().casefold()
-        match_pos: tuple[int, int] | None = None
-        matched_label = ""
-        for r_idx, row in enumerate(msg.buttons):
-            for c_idx, btn in enumerate(row):
-                label = (getattr(btn, "text", "") or "").strip()
-                if label.casefold() == wanted:
-                    match_pos = (r_idx, c_idx)
-                    matched_label = label
-                    break
-            if match_pos is not None:
-                break
-
-        if match_pos is None:
-            for r_idx, row in enumerate(msg.buttons):
-                for c_idx, btn in enumerate(row):
-                    label = (getattr(btn, "text", "") or "").strip()
-                    if wanted in label.casefold():
-                        match_pos = (r_idx, c_idx)
-                        matched_label = label
-                        break
-                if match_pos is not None:
-                    break
-
-        if match_pos is None:
+        found = _find_button(msg.buttons, button_text)
+        if found is None:
             available = [getattr(b, "text", "") for row in msg.buttons for b in row]
             raise ValueError(f"Button '{button_text}' not found. Available: {available}")
+        match_pos, matched_label = found
 
         if self.settings.dry_run:
             logger.info("[DRY_RUN] Would click button '%s' on msg %s in %s", matched_label, message_id, target)
@@ -271,8 +263,30 @@ class TelegramBridge:
         return {"saved_path": str(saved)}
 
     async def poll_games_menu(self) -> list[dict[str, Any]]:
-        """Send /games to @tdsiitmbot (even in DRY_RUN, reading /games is safe!) and return recent DM messages."""
+        """Refresh the existing /games menu in-place without sending a new /games message, falling back to /games only when needed."""
         bot = self._resolve_target("bot")
+        recent_raw = await self.client.get_messages(bot, limit=25)
+
+        for label in ("Refresh games", "Back to games"):
+            for msg in recent_raw:
+                if not getattr(getattr(msg, "sender", None), "bot", False):
+                    continue
+                found = _find_button(getattr(msg, "buttons", None), label)
+                if found is None:
+                    continue
+                pos, matched = found
+                try:
+                    logger.debug("Refreshing games menu via '%s' button on msg %d", matched, msg.id)
+                    await msg.click(pos[0], pos[1])
+                    await asyncio.sleep(2.5)
+                    updated = await self.client.get_messages(bot, ids=msg.id)
+                    if updated is not None:
+                        return [format_telethon_message(updated).to_dict()]
+                except Exception as exc:
+                    logger.warning("In-place '%s' click failed on msg %d (%s); falling back.", matched, msg.id, exc)
+                break
+
+        logger.info("No refreshable games message found; sending /games once to create one.")
         await self.client.send_message(bot, "/games")
         await asyncio.sleep(3.0)
         return await self.get_recent_messages("bot", limit=8)

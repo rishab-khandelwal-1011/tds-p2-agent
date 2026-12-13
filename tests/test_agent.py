@@ -8,11 +8,14 @@ from typing import Any
 
 import pytest
 
+from types import SimpleNamespace
+
 from tds_p2_agent.agent import Project2Agent
 from tds_p2_agent.config import Settings
 from tds_p2_agent.llm import LLMResponse, ToolCall, _sanitize_gemini_schema
 from tds_p2_agent.main import compute_games_fingerprint
 from tds_p2_agent.state import StateStore
+from tds_p2_agent.telegram_bridge import TelegramBridge
 from tds_p2_agent.tools import TOOL_SPECS, ToolExecutor, compute_split_marks_round
 
 
@@ -244,3 +247,76 @@ def test_gemini_schema_sanitization() -> None:
         assert "default" not in json.dumps(sanitized)
         for prop in sanitized.get("properties", {}).values():
             assert "type" in prop
+
+
+async def test_poll_games_menu_clicks_refresh_in_place(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    clicks: list[tuple[int, int, int]] = []
+    sent_texts: list[str] = []
+
+    class FakeBotMsg:
+        def __init__(self, msg_id: int, text: str, buttons: list[list[Any]]) -> None:
+            self.id = msg_id
+            self.date = None
+            self.sender = SimpleNamespace(first_name="TDS IITM", last_name="", username="tdsiitmbot", bot=True, id=99)
+            self.reply_to = None
+            self.raw_text = text
+            self.entities = None
+            self.buttons = buttons
+            self.media = None
+
+        async def click(self, r: int, c: int) -> None:
+            clicks.append((self.id, r, c))
+            self.raw_text = "Refreshed games list"
+
+    menu_msg = FakeBotMsg(
+        500,
+        "Initial games list",
+        [[SimpleNamespace(text="Open Task 1", url=None)], [SimpleNamespace(text="Refresh games", url=None)]],
+    )
+
+    class FakeTelethonClient:
+        def __init__(self, msgs: list[Any]) -> None:
+            self._msgs = msgs
+
+        async def get_messages(self, entity: Any, limit: int | None = None, ids: int | None = None) -> Any:
+            if ids is not None:
+                for m in self._msgs:
+                    if m.id == ids:
+                        return m
+                return None
+            return self._msgs[: (limit or 15)]
+
+        async def send_message(self, entity: Any, text: str, reply_to: int | None = None) -> Any:
+            sent_texts.append(text)
+            return FakeBotMsg(501, text, [])
+
+    client = FakeTelethonClient([menu_msg])
+    bridge = TelegramBridge(client, settings)  # type: ignore[arg-type]
+    bridge.bot_entity = SimpleNamespace(id=99)
+
+    res = await bridge.poll_games_menu()
+    assert clicks == [(500, 1, 0)]
+    assert sent_texts == []
+    assert len(res) == 1
+    assert res[0]["text"] == "Refreshed games list"
+    assert compute_games_fingerprint(res) != compute_games_fingerprint([{"sender_is_bot": True, "text": "Initial games list", "buttons": [{"text": "Open Task 1"}, {"text": "Refresh games"}]}])
+
+
+async def test_poll_games_menu_falls_back_when_no_button(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    sent_texts: list[str] = []
+
+    class FakeTelethonClient:
+        async def get_messages(self, entity: Any, limit: int | None = None, ids: int | None = None) -> Any:
+            return []
+
+        async def send_message(self, entity: Any, text: str, reply_to: int | None = None) -> Any:
+            sent_texts.append(text)
+            return SimpleNamespace(id=600)
+
+    bridge = TelegramBridge(FakeTelethonClient(), settings)  # type: ignore[arg-type]
+    bridge.bot_entity = SimpleNamespace(id=99)
+
+    await bridge.poll_games_menu()
+    assert sent_texts == ["/games"]

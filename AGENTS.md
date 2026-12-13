@@ -24,7 +24,7 @@ Execution checklist for Split the Marks:
 5. Check the bot's confirmation reply and record the round in state (`state_set("split_marks_last_completed_round", <round>)`) only AFTER `@tdsiitmbot` confirms it.
 
 ## General Task Execution Rules
-- **Inline buttons**: The `/games` menu buttons belong to `target="bot"`, never `target="group"`.
+- **Inline buttons**: The `/games` menu buttons belong to `target="bot"`, never `target="group"`. When refreshing the bot's games list during a turn, prefer clicking `Refresh games` on an existing bot message instead of sending `/games`.
 - **Do not touch already-finished games**: If `/games` shows a game is `Completed`, `Graded`, or `Attempted` (including `Participation Guess`, `Attendance`, `Form a Group`, `Participation Guess 2`, and `Split the Marks` Round 1 from Dec 12), leave it alone — do NOT send `/open` in the group or DM for it, and call `mark_game_handled` to record it so future polls skip it cleanly.
 - **Verify with code & tools**: If a question involves math, data parsing, URLs, files, APIs, encoding, or logic puzzles, use `http_fetch` and `run_python` to compute and double-check the exact answer before sending.
 - **Verify submission feedback**: After sending `/answer`, replying to a question, or clicking a button, always read the bot's response. If the bot indicates an error, invalid format, or retryable failure, analyze the message and try again.

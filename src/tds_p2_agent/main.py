@@ -162,14 +162,14 @@ class AgentRunner:
 
     async def _poll_once(self, force_agent: bool = False) -> None:
         async with self._agent_lock:
-            logger.info("Polling /games on @%s...", self.settings.bot_username)
+            logger.info("Refreshing games menu on @%s...", self.settings.bot_username)
             messages = await self.bridge.poll_games_menu()
             fp = compute_games_fingerprint(messages)
             prev_fp = self.state.get_last_games_fingerprint()
             self.state.record_poll(fp)
 
             if not force_agent and prev_fp == fp:
-                logger.info("Poll check complete: /games output unchanged (fingerprint=%s). Skipping LLM call.", fp)
+                logger.info("Poll check complete: games menu unchanged (fingerprint=%s). Skipping LLM call.", fp)
                 return
 
             logger.info("Games menu changed or initial check (fp=%s -> %s). Invoking agent...", prev_fp, fp)
