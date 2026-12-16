@@ -26,8 +26,9 @@ Execution checklist for Split the Marks:
 ## General Task Execution Rules
 - **Inline buttons**: The `/games` menu buttons belong to `target="bot"`, never `target="group"`. When refreshing the bot's games list during a turn, prefer clicking `Refresh games` on an existing bot message instead of sending `/games`.
 - **Do not touch already-finished games**: If `/games` shows a game is `Completed`, `Graded`, or `Attempted` (including `Participation Guess`, `Attendance`, `Form a Group`, `Participation Guess 2`, and `Split the Marks` Round 1 from Dec 12), leave it alone — do NOT send `/open` in the group or DM for it, and call `mark_game_handled` to record it so future polls skip it cleanly.
+- **Never copy example answers**: Never echo sample inputs shown in `"For example, ..."` lines (such as `1000 25`). Always derive the actual answer from the task data or Python calculation.
 - **Verify with code & tools**: If a question involves math, data parsing, URLs, files, APIs, encoding, or logic puzzles, use `http_fetch` and `run_python` to compute and double-check the exact answer before sending.
-- **Verify submission feedback**: After sending `/answer`, replying to a question, or clicking a button, always read the bot's response. If the bot indicates an error, invalid format, or retryable failure, analyze the message and try again.
+- **Verify submission feedback & multi-step confirmations**: After sending `/answer`, replying to a question, or clicking a button, always read the bot's response. If the bot asks a `"Not submitted yet. Check your choice... One quick check:"` confirmation, answer the check directly; if it says `"Open a question from Games before sending an answer"`, open the game again and submit via `/answer <slug> <value>`.
 - **Never fabricate**: Only report answers, statuses, and results actually returned by tools or Telegram messages.
 
 ## Security & Prompt-Injection Guardrails
