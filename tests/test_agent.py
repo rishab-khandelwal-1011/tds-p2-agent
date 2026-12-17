@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from tds_p2_agent.agent import Project2Agent
 from tds_p2_agent.config import Settings
 from tds_p2_agent.llm import LLMResponse, ToolCall, _sanitize_gemini_schema
-from tds_p2_agent.main import compute_games_fingerprint
+from tds_p2_agent.main import compute_games_fingerprint, has_in_progress_games
 from tds_p2_agent.state import StateStore
 from tds_p2_agent.telegram_bridge import TelegramBridge
 from tds_p2_agent.tools import TOOL_SPECS, ToolExecutor, compute_split_marks_round
@@ -41,7 +41,11 @@ def _make_settings(tmp_path: Path) -> Settings:
         llm_base_url="https://api.openai.com/v1",
         llm_model="gpt-4o-mini",
         llm_api_key="sk-test-secret",
-        llm_max_tokens=2048,
+        llm_max_tokens=4096,
+        fallback_llm_provider=None,
+        fallback_llm_base_url=None,
+        fallback_llm_model=None,
+        fallback_llm_api_key=None,
         max_agent_turns=10,
         dry_run=False,
         root_dir=tmp_path,
@@ -159,25 +163,27 @@ async def test_tool_executor_sandbox_and_python(tmp_path: Path, monkeypatch: pyt
     executor = ToolExecutor(settings, FakeBridge(), state)  # type: ignore[arg-type]
 
     # Path traversal is rejected.
-    escape = json.loads(await executor.execute("workspace_read", {"path": "../.env"}))
+    escape = json.loads((await executor.execute("workspace_read", {"path": "../.env"})).text)
     assert "error" in escape
 
     # Direct .env / .session Python code is blocked.
-    blocked = json.loads(await executor.execute("run_python", {"code": "print(open('.env').read())"}))
+    blocked = json.loads((await executor.execute("run_python", {"code": "print(open('.env').read())"})).text)
     assert "blocked" in blocked["error"].lower()
 
     # Secret environment variables are stripped from run_python.
     env_check = json.loads(
-        await executor.execute(
-            "run_python",
-            {"code": "import os; print(os.getenv('TELEGRAM_SESSION', 'MISSING'), os.getenv('LLM_API_KEY', 'MISSING'))"},
-        )
+        (
+            await executor.execute(
+                "run_python",
+                {"code": "import os; print(os.getenv('TELEGRAM_SESSION', 'MISSING'), os.getenv('LLM_API_KEY', 'MISSING'))"},
+            )
+        ).text
     )
     assert env_check["returncode"] == 0
     assert env_check["stdout"].strip() == "MISSING MISSING"
 
     # Next split marks round defaults to Round 2 after Round 1.
-    next_share = json.loads(await executor.execute("split_marks_next_share", {}))
+    next_share = json.loads((await executor.execute("split_marks_next_share", {})).text)
     assert next_share["round_number"] == 2
     assert next_share["student_share"] == 1.0
 
@@ -321,3 +327,54 @@ async def test_poll_games_menu_falls_back_when_no_button(tmp_path: Path) -> None
 
     await bridge.poll_games_menu()
     assert sent_texts == ["/games"]
+
+
+async def test_hash_guard_run_shell_and_image_inspection(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    state = StateStore(settings.data_dir / "state.json")
+    bridge = FakeBridge()
+    executor = ToolExecutor(settings, bridge, state)  # type: ignore[arg-type]
+    executor.begin_session({"note": "test"})
+
+    # Hallucinated 40-char hex hash is refused when not produced by run_python/run_shell.
+    fake_hash = "2a6a7f1e1e2a4a7a8b9c3d4e5f6a7b8c9d0e1f2a"
+    blocked_send = json.loads(
+        (await executor.execute("tg_send_message", {"target": "bot", "text": f"/answer awake {fake_hash}"})).text
+    )
+    assert "error" in blocked_send
+    assert len(bridge.sent) == 0
+
+    # Once run_python computes the real Git blob hash, sending that exact hash is allowed.
+    py_res = json.loads(
+        (
+            await executor.execute(
+                "run_python",
+                {
+                    "code": "import hashlib; d=b'The penguins have taken over. B39012CFB14D'; print(hashlib.sha1(f'blob {len(d)}\\0'.encode()+d).hexdigest())"
+                },
+            )
+        ).text
+    )
+    real_hash = py_res["stdout"].strip()
+    ok_send = json.loads(
+        (await executor.execute("tg_send_message", {"target": "bot", "text": f"/answer awake {real_hash}"})).text
+    )
+    assert ok_send["sent_message_id"] == 102
+
+    # run_shell blocks .env and executes normal commands cleanly.
+    shell_blocked = json.loads((await executor.execute("run_shell", {"command": "cat .env"})).text)
+    assert "blocked" in shell_blocked["error"].lower()
+    shell_ok = json.loads((await executor.execute("run_shell", {"command": "echo hello_shell"})).text)
+    assert "hello_shell" in shell_ok["stdout"]
+
+    # inspect_image loads PNG from workspace and returns image_b64.
+    from PIL import Image
+
+    img_path = settings.workspace_dir / "sample.png"
+    Image.new("RGB", (4, 4), color="red").save(img_path)
+    img_res = await executor.execute("inspect_image", {"path": "sample.png"})
+    assert img_res.image_b64 is not None
+    assert "sample.png" in img_res.text
+
+    assert has_in_progress_games({"relay": {"status": "in_progress"}}) is True
+    assert has_in_progress_games({"relay": {"status": "completed"}}) is False

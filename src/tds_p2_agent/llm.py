@@ -1,9 +1,10 @@
-"""Unified multi-provider LLM client with tool calling (OpenAI-compatible, Gemini, Anthropic)."""
+"""Unified multimodal multi-provider LLM client with tool calling and optional failover."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -11,6 +12,8 @@ from typing import Any
 import httpx
 
 from .config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -58,11 +61,11 @@ def _sanitize_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 class LLMClient:
-    """Thin async HTTP client for tool-calling loops across OpenAI, Gemini, and Anthropic."""
+    """Async HTTP client for tool-calling + multimodal loops with automatic failover."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.http = httpx.AsyncClient(timeout=60.0)
+        self.http = httpx.AsyncClient(timeout=90.0)
 
     async def close(self) -> None:
         await self.http.aclose()
@@ -73,13 +76,59 @@ class LLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
     ) -> LLMResponse:
+        try:
+            return await self._call_provider(
+                provider=self.settings.llm_provider,
+                base_url=self.settings.llm_base_url,
+                model=self.settings.llm_model,
+                api_key=self.settings.llm_api_key,
+                system_prompt=system_prompt,
+                messages=messages,
+                tools=tools,
+            )
+        except Exception as primary_exc:
+            if (
+                self.settings.fallback_llm_provider
+                and self.settings.fallback_llm_base_url
+                and self.settings.fallback_llm_model
+                and self.settings.fallback_llm_api_key
+            ):
+                logger.warning(
+                    "Primary LLM (%s/%s) failed (%s); failing over to %s/%s.",
+                    self.settings.llm_provider,
+                    self.settings.llm_model,
+                    primary_exc,
+                    self.settings.fallback_llm_provider,
+                    self.settings.fallback_llm_model,
+                )
+                return await self._call_provider(
+                    provider=self.settings.fallback_llm_provider,
+                    base_url=self.settings.fallback_llm_base_url,
+                    model=self.settings.fallback_llm_model,
+                    api_key=self.settings.fallback_llm_api_key,
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    tools=tools,
+                )
+            raise
+
+    async def _call_provider(
+        self,
+        provider: str,
+        base_url: str,
+        model: str,
+        api_key: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> LLMResponse:
         for attempt in range(3):
             try:
-                if self.settings.llm_provider == "gemini":
-                    return await self._complete_gemini(system_prompt, messages, tools)
-                if self.settings.llm_provider == "anthropic":
-                    return await self._complete_anthropic(system_prompt, messages, tools)
-                return await self._complete_openai(system_prompt, messages, tools)
+                if provider == "gemini":
+                    return await self._complete_gemini(base_url, model, api_key, system_prompt, messages, tools)
+                if provider == "anthropic":
+                    return await self._complete_anthropic(base_url, model, api_key, system_prompt, messages, tools)
+                return await self._complete_openai(base_url, model, api_key, system_prompt, messages, tools)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in {429, 500, 502, 503, 504} and attempt < 2:
                     await asyncio.sleep(2.0 * (attempt + 1))
@@ -96,10 +145,34 @@ class LLMClient:
 
     async def _complete_openai(
         self,
+        base_url: str,
+        model: str,
+        api_key: str,
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
     ) -> LLMResponse:
+        oai_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for m in messages:
+            role = m.get("role")
+            if role == "user_image":
+                oai_messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": m.get("caption", "Image:")},
+                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{m['image_b64']}"}},
+                        ],
+                    }
+                )
+            elif role == "tool":
+                oai_messages.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": str(m["content"])})
+            elif role == "assistant" and "gemini_parts" in m:
+                text = " ".join(p.get("text", "") for p in m["gemini_parts"] if "text" in p).strip()
+                oai_messages.append({"role": "assistant", "content": text or "(tool call)"})
+            else:
+                oai_messages.append(m)
+
         oai_tools = [
             {
                 "type": "function",
@@ -112,18 +185,18 @@ class LLMClient:
             for t in tools
         ]
         payload = {
-            "model": self.settings.llm_model,
-            "messages": [{"role": "system", "content": system_prompt}, *messages],
+            "model": model,
+            "messages": oai_messages,
             "tools": oai_tools,
             "tool_choice": "auto",
             "max_tokens": self.settings.llm_max_tokens,
             "temperature": 0.2,
         }
         headers = {
-            "Authorization": f"Bearer {self.settings.llm_api_key}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
-        resp = await self.http.post(f"{self.settings.llm_base_url}/chat/completions", json=payload, headers=headers)
+        resp = await self.http.post(f"{base_url}/chat/completions", json=payload, headers=headers)
         resp.raise_for_status()
         data = resp.json()
         msg = data["choices"][0]["message"]
@@ -145,6 +218,9 @@ class LLMClient:
 
     async def _complete_gemini(
         self,
+        base_url: str,
+        model: str,
+        api_key: str,
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
@@ -154,9 +230,25 @@ class LLMClient:
             role = m["role"]
             if role == "user":
                 contents.append({"role": "user", "parts": [{"text": str(m.get("content", ""))}]})
+            elif role == "user_image":
+                contents.append(
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"text": m.get("caption", "Image:")},
+                            {"inlineData": {"mimeType": "image/png", "data": m["image_b64"]}},
+                        ],
+                    }
+                )
             elif role == "assistant":
                 if "gemini_parts" in m:
                     contents.append({"role": "model", "parts": m["gemini_parts"]})
+                elif m.get("tool_calls"):
+                    parts = [
+                        {"functionCall": {"name": tc["function"]["name"], "args": _parse_json_args(tc["function"].get("arguments"))}}
+                        for tc in m["tool_calls"]
+                    ]
+                    contents.append({"role": "model", "parts": parts})
                 else:
                     contents.append({"role": "model", "parts": [{"text": str(m.get("content", ""))}]})
             elif role == "tool":
@@ -189,10 +281,10 @@ class LLMClient:
                     ]
                 }
             ],
-            "generationConfig": {"temperature": 0.2},
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": self.settings.llm_max_tokens},
         }
-        url = f"{self.settings.llm_base_url}/models/{self.settings.llm_model}:generateContent"
-        resp = await self.http.post(url, params={"key": self.settings.llm_api_key}, json=payload)
+        url = f"{base_url}/models/{model}:generateContent"
+        resp = await self.http.post(url, params={"key": api_key}, json=payload)
         resp.raise_for_status()
         data = resp.json()
         parts = data["candidates"][0]["content"].get("parts", [])
@@ -218,6 +310,9 @@ class LLMClient:
 
     async def _complete_anthropic(
         self,
+        base_url: str,
+        model: str,
+        api_key: str,
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
@@ -227,6 +322,16 @@ class LLMClient:
             role = m["role"]
             if role == "user":
                 ant_messages.append({"role": "user", "content": str(m.get("content", ""))})
+            elif role == "user_image":
+                ant_messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": m.get("caption", "Image:")},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": m["image_b64"]}},
+                        ],
+                    }
+                )
             elif role == "assistant":
                 ant_messages.append({"role": "assistant", "content": m.get("anthropic_content", m.get("content", ""))})
             elif role == "tool":
@@ -241,8 +346,8 @@ class LLMClient:
                     ant_messages.append({"role": "user", "content": [block]})
 
         payload = {
-            "model": self.settings.llm_model,
-            "max_tokens": 4096,
+            "model": model,
+            "max_tokens": self.settings.llm_max_tokens,
             "system": system_prompt,
             "messages": ant_messages,
             "tools": [
@@ -256,11 +361,11 @@ class LLMClient:
             "temperature": 0.2,
         }
         headers = {
-            "x-api-key": self.settings.llm_api_key,
+            "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
         }
-        resp = await self.http.post(f"{self.settings.llm_base_url}/messages", json=payload, headers=headers)
+        resp = await self.http.post(f"{base_url}/messages", json=payload, headers=headers)
         resp.raise_for_status()
         data = resp.json()
         blocks = data.get("content", [])

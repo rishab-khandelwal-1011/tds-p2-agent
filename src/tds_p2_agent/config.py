@@ -38,6 +38,10 @@ class Settings:
     llm_model: str
     llm_api_key: str
     llm_max_tokens: int
+    fallback_llm_provider: str | None
+    fallback_llm_base_url: str | None
+    fallback_llm_model: str | None
+    fallback_llm_api_key: str | None
     max_agent_turns: int
     dry_run: bool
     root_dir: Path
@@ -95,6 +99,19 @@ class Settings:
         session_file = (root / session_file_raw).resolve()
         session_file.parent.mkdir(parents=True, exist_ok=True)
 
+        fallback_key = (os.getenv("FALLBACK_LLM_API_KEY") or "").strip() or None
+        fallback_provider = (os.getenv("FALLBACK_LLM_PROVIDER") or "gemini").strip().lower() if fallback_key else None
+        fallback_url = (
+            (os.getenv("FALLBACK_LLM_BASE_URL") or default_urls.get(fallback_provider or "", "")).strip().rstrip("/")
+            if fallback_provider
+            else None
+        )
+        fallback_model = (
+            (os.getenv("FALLBACK_LLM_MODEL") or default_models.get(fallback_provider or "", "")).strip()
+            if fallback_provider
+            else None
+        )
+
         return cls(
             telegram_api_id=api_id,
             telegram_api_hash=api_hash,
@@ -110,8 +127,12 @@ class Settings:
             llm_base_url=base_url,
             llm_model=model,
             llm_api_key=api_key,
-            llm_max_tokens=max(256, _parse_int(os.getenv("LLM_MAX_TOKENS"), 2048) or 2048),
-            max_agent_turns=max(4, _parse_int(os.getenv("MAX_AGENT_TURNS"), 20) or 20),
+            llm_max_tokens=max(256, _parse_int(os.getenv("LLM_MAX_TOKENS"), 4096) or 4096),
+            fallback_llm_provider=fallback_provider,
+            fallback_llm_base_url=fallback_url,
+            fallback_llm_model=fallback_model,
+            fallback_llm_api_key=fallback_key,
+            max_agent_turns=max(4, _parse_int(os.getenv("MAX_AGENT_TURNS"), 25) or 25),
             dry_run=_parse_bool(os.getenv("DRY_RUN"), False),
             root_dir=root,
             data_dir=data_dir,

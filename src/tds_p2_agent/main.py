@@ -1,4 +1,4 @@
-"""Main daemon: 5-minute /games poller + real-time Telegram listener for @tdsiitmbot and P2 group."""
+"""Main daemon: 5-minute /games refresher + real-time Telegram listener for @tdsiitmbot and P2 group."""
 
 from __future__ import annotations
 
@@ -46,8 +46,12 @@ def compute_games_fingerprint(messages: list[dict[str, Any]]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def has_in_progress_games(games: dict[str, Any]) -> bool:
+    return any(isinstance(v, dict) and v.get("status") == "in_progress" for v in games.values())
+
+
 class AgentRunner:
-    """Coordinates periodic polling and real-time Telegram events without concurrent races."""
+    """Coordinates periodic polling and real-time Telegram events without dropping mid-turn messages."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -60,10 +64,17 @@ class AgentRunner:
         self._agent_lock = asyncio.Lock()
         self._pending_event = asyncio.Event()
         self._pending_reasons: list[dict[str, Any]] = []
+        self._suppress_dm_during_poll_or_turn = False
+        self._last_group_msg_id: int = 0
 
     async def start(self, run_once: bool = False, trigger_test_agent: bool = False) -> None:
         await self.client.start()
         await self.bridge.initialize()
+
+        if self.bridge.group_entity is not None:
+            recent_group = await self.bridge.get_recent_messages("group", limit=1)
+            if recent_group:
+                self._last_group_msg_id = int(recent_group[-1]["id"])
 
         try:
             if trigger_test_agent:
@@ -102,9 +113,11 @@ class AgentRunner:
 
         @self.client.on(events.NewMessage(chats=self.bridge.bot_entity))
         async def on_bot_dm(event: events.NewMessage.Event) -> None:
-            if self._agent_lock.locked():
+            if self._suppress_dm_during_poll_or_turn:
                 return
             msg = format_telethon_message(event.message)
+            if not msg.sender_is_bot and getattr(event.message, "out", False):
+                return
             if not msg.sender_is_bot:
                 return
             logger.info("Real-time DM from @%s (msg %d)", self.settings.bot_username, msg.id)
@@ -114,11 +127,11 @@ class AgentRunner:
 
             @self.client.on(events.NewMessage(chats=self.bridge.group_entity))
             async def on_group_msg(event: events.NewMessage.Event) -> None:
-                if self._agent_lock.locked():
-                    return
+                # Never drop incoming group messages (e.g. a teammate sharing a fragment while agent lock is held).
                 msg = format_telethon_message(event.message)
                 sender_id = getattr(event.message, "sender_id", None)
-                if sender_id == self.bridge.me_id:
+                if sender_id == self.bridge.me_id or getattr(event.message, "out", False):
+                    self._last_group_msg_id = max(self._last_group_msg_id, msg.id)
                     return
                 if bot_id is not None and sender_id == bot_id:
                     reason = "realtime_group_bot_message"
@@ -130,6 +143,9 @@ class AgentRunner:
                 self._queue_realtime(reason, msg.to_dict())
 
     def _queue_realtime(self, reason: str, payload: dict[str, Any]) -> None:
+        msg_id = payload.get("id")
+        if any(ev["reason"] == reason and ev["message"].get("id") == msg_id for ev in self._pending_reasons):
+            return
         self._pending_reasons.append({"reason": reason, "message": payload})
         self._pending_event.set()
 
@@ -144,14 +160,19 @@ class AgentRunner:
             if not batch:
                 continue
             async with self._agent_lock:
+                self._suppress_dm_during_poll_or_turn = True
                 try:
                     summary = await self.agent.handle_event("realtime_messages", {"events": batch})
                     logger.info("Realtime agent summary: %s", summary)
+                    for ev in batch:
+                        if "group" in ev["reason"]:
+                            self._last_group_msg_id = max(self._last_group_msg_id, int(ev["message"].get("id", 0)))
                 except Exception:
                     logger.exception("Error handling realtime event batch")
+                finally:
+                    self._suppress_dm_during_poll_or_turn = False
 
     async def _poll_loop(self) -> None:
-        # Run first check shortly after startup.
         await asyncio.sleep(2.0)
         while True:
             try:
@@ -162,29 +183,50 @@ class AgentRunner:
 
     async def _poll_once(self, force_agent: bool = False) -> None:
         async with self._agent_lock:
-            logger.info("Refreshing games menu on @%s...", self.settings.bot_username)
-            messages = await self.bridge.poll_games_menu()
-            fp = compute_games_fingerprint(messages)
-            prev_fp = self.state.get_last_games_fingerprint()
-            self.state.record_poll(fp)
+            self._suppress_dm_during_poll_or_turn = True
+            try:
+                logger.info("Refreshing games menu on @%s...", self.settings.bot_username)
+                messages = await self.bridge.poll_games_menu()
+                fp = compute_games_fingerprint(messages)
+                prev_fp = self.state.get_last_games_fingerprint()
+                self.state.record_poll(fp)
 
-            if not force_agent and prev_fp == fp:
-                logger.info("Poll check complete: games menu unchanged (fingerprint=%s). Skipping LLM call.", fp)
-                return
+                group_wake_messages: list[dict[str, Any]] = []
+                if self.bridge.group_entity is not None and has_in_progress_games(self.state.all_games()):
+                    recent_group = await self.bridge.get_recent_messages("group", limit=10)
+                    new_group = [m for m in recent_group if int(m["id"]) > self._last_group_msg_id]
+                    if new_group:
+                        group_wake_messages = new_group
+                        self._last_group_msg_id = max(int(m["id"]) for m in new_group)
 
-            logger.info("Games menu changed or initial check (fp=%s -> %s). Invoking agent...", prev_fp, fp)
-            summary = await self.agent.handle_event(
-                "scheduled_games_poll",
-                {"fingerprint": fp, "recent_bot_messages": messages},
-            )
-            logger.info("Poll agent summary: %s", summary)
+                if not force_agent and prev_fp == fp and not group_wake_messages:
+                    logger.info("Poll check complete: games menu unchanged (fingerprint=%s). Skipping LLM call.", fp)
+                    return
+
+                logger.info(
+                    "Games menu changed or active group update (fp=%s -> %s, new_group=%d). Invoking agent...",
+                    prev_fp,
+                    fp,
+                    len(group_wake_messages),
+                )
+                payload: dict[str, Any] = {"fingerprint": fp, "recent_bot_messages": messages}
+                if group_wake_messages:
+                    payload["new_group_messages"] = group_wake_messages
+                summary = await self.agent.handle_event("scheduled_games_poll", payload)
+                logger.info("Poll agent summary: %s", summary)
+            finally:
+                self._suppress_dm_during_poll_or_turn = False
 
     async def _run_test_agent(self) -> None:
         async with self._agent_lock:
-            logger.info("Sending /test_agent to @%s...", self.settings.bot_username)
-            res = await self.bridge.send_message("bot", "/test_agent", wait_seconds=3.5)
-            summary = await self.agent.handle_event("manual_test_agent", res)
-            logger.info("/test_agent summary: %s", summary)
+            self._suppress_dm_during_poll_or_turn = True
+            try:
+                logger.info("Sending /test_agent to @%s...", self.settings.bot_username)
+                res = await self.bridge.send_message("bot", "/test_agent", wait_seconds=3.5)
+                summary = await self.agent.handle_event("manual_test_agent", res)
+                logger.info("/test_agent summary: %s", summary)
+            finally:
+                self._suppress_dm_during_poll_or_turn = False
 
     async def _health_server(self, port: int) -> None:
         """Minimal HTTP health endpoint when a PaaS sets PORT."""

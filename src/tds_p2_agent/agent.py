@@ -42,13 +42,13 @@ Handled Games: {handled}
 
 ## Operating Procedure
 1. Inspect the trigger context carefully. If needed, call `tg_get_messages` on `'bot'` and/or `'group'` to see the full conversation and inline buttons.
-2. Check if there is an actionable, unhandled game, a `/test_agent` challenge, or a group task (`Split the Marks`, etc.).
-   - If all listed games are already `Completed`, `Graded`, or `Attempted` (and no new round or test challenge is open), do NOT modify or re-submit them; simply call `mark_game_handled` if not yet recorded and report `NO_ACTION_NEEDED`.
-3. To open a game from `/games`, click its inline button (`tg_click_button`) or send `/open <slug>`.
-4. Read the full question, any linked URLs (`http_fetch`), and any attachments (`tg_download_attachment`). You MUST use `run_python` to compute and verify any hash, git command, calculation, or data parsing — NEVER invent or guess computed values or hashes.
+2. Check if there is an actionable, unhandled game, a `/test_agent` challenge, a `in_progress` group task whose teammates just posted, or a new round.
+   - If all listed games are already `Completed`, `Graded`, `Attempted`, or closed (and no new round, test challenge, or unsubmitted `in_progress` task is actionable), do NOT modify or re-submit them; record them with `mark_game_handled` if missing and report `NO_ACTION_NEEDED`.
+3. To open a game from `/games`, click its inline button (`tg_click_button`) or send `/open <slug>` (in DM or `group`, whichever the instructions require).
+4. Read the full question, any linked URLs (`http_fetch` / `http_download`), and any attachments (`tg_download_attachment`, and `inspect_image` for images). You MUST use `run_python` or `run_shell` to compute and verify any hash, git command, SQL query, calculation, or data parsing — NEVER invent or guess computed values or hashes.
 5. For group tasks requiring all 3 members (Rishab, Kartik, Varshini): NEVER fabricate a teammate's input or guess missing fragments. If a teammate hasn't posted their real input in `group` yet, ask once if needed, mark `in_progress`, and STOP to wait for their message.
 6. Submit ONLY the exact format requested (no conversational prefix) in the exact place requested (DM vs `group`, and `reply_to` the bot's message ID when requested).
-7. ALWAYS check the bot's response after submitting. If the bot rejects the answer, diagnose the actual cause with `run_python` rather than repeating or guessing similar inputs (max 3 attempts).
+7. ALWAYS check the bot's response after submitting. If the bot rejects the answer, diagnose the actual cause with `run_python` / `run_shell` rather than repeating or guessing similar inputs (max 3 attempts).
 8. Once confirmed (or if waiting on a teammate), call `mark_game_handled` (and `state_set` if a Split the Marks round completed) and return a concise summary of what happened.
 """
 
@@ -63,6 +63,7 @@ class Project2Agent:
         self.state = state
 
     async def handle_event(self, trigger_reason: str, context_payload: dict) -> str:
+        self.executor.begin_session(context_payload)
         system_prompt = _build_system_prompt(self.settings, self.state)
         user_prompt = (
             f"Trigger: {trigger_reason}\n"
@@ -81,38 +82,30 @@ class Project2Agent:
                 self.state.append_history("agent_done", {"trigger": trigger_reason, "summary": summary[:500]})
                 return summary
 
-            if self.settings.llm_provider == "openai":
-                messages.append(response.raw_assistant_message)
-            else:
-                messages.append(response.raw_assistant_message)
+            messages.append(response.raw_assistant_message)
+            pending_images: list[dict] = []
 
             for tc in response.tool_calls:
                 logger.info("Tool call: %s(%s)", tc.name, json.dumps(tc.arguments, ensure_ascii=False)[:200])
-                tool_output = await self.executor.execute(tc.name, tc.arguments)
-                if self.settings.llm_provider == "openai":
-                    messages.append(
+                res = await self.executor.execute(tc.name, tc.arguments)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": res.text,
+                    }
+                )
+                if res.image_b64:
+                    pending_images.append(
                         {
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "content": tool_output,
+                            "role": "user_image",
+                            "caption": res.image_caption or "Attached image:",
+                            "image_b64": res.image_b64,
                         }
                     )
-                elif self.settings.llm_provider == "gemini":
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "name": tc.name,
-                            "content": tool_output,
-                        }
-                    )
-                else:
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "content": tool_output,
-                        }
-                    )
+
+            messages.extend(pending_images)
 
         summary = f"Reached MAX_AGENT_TURNS ({self.settings.max_agent_turns}) during {trigger_reason}"
         self.state.append_history("agent_turn_limit", {"trigger": trigger_reason})

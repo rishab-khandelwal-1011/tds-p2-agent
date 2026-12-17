@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import os
 import re
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -25,9 +28,18 @@ SPLIT_MARKS_ROTATION: dict[int, dict[str, float]] = {
 }
 
 _SECRET_ENV_PATTERNS = re.compile(
-    r"(TELEGRAM_|LLM_|OPENAI_|OPENROUTER_|GEMINI_|ANTHROPIC_|API_KEY|SESSION|TOKEN|SECRET|PASSWORD)",
+    r"(TELEGRAM_|LLM_|FALLBACK_LLM_|OPENAI_|OPENROUTER_|GEMINI_|ANTHROPIC_|API_KEY|SESSION|TOKEN|SECRET|PASSWORD)",
     re.IGNORECASE,
 )
+
+_HEX_HASH_RE = re.compile(r"\b[0-9a-fA-F]{32,128}\b")
+
+
+@dataclass
+class ToolResult:
+    text: str
+    image_b64: str | None = None
+    image_caption: str | None = None
 
 
 def compute_split_marks_round(round_number: int, student_name: str = "Rishab Khandelwal") -> dict[str, Any]:
@@ -52,7 +64,7 @@ def compute_split_marks_round(round_number: int, student_name: str = "Rishab Kha
 
 
 def _sanitized_env() -> dict[str, str]:
-    """Strip secrets from child Python subprocess environment."""
+    """Strip secrets from child subprocess environment."""
     return {k: v for k, v in os.environ.items() if not _SECRET_ENV_PATTERNS.search(k)}
 
 
@@ -64,10 +76,14 @@ def _resolve_workspace_path(workspace_dir: Path, rel_path: str) -> Path:
     return candidate
 
 
+def _extract_hex_tokens(text: str) -> set[str]:
+    return {m.group(0).lower() for m in _HEX_HASH_RE.finditer(text or "")}
+
+
 TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "tg_get_messages",
-        "description": "Read recent messages (including message IDs, text, URLs, and inline buttons) from 'bot' (@tdsiitmbot DM) or 'group' (IITM TDS P2 group).",
+        "description": "Read recent messages (including message IDs, text, URLs, attachments, and inline buttons) from 'bot' (@tdsiitmbot DM) or 'group' (IITM TDS P2 group).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -93,7 +109,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "tg_click_button",
-        "description": "Click an inline keyboard button on a message in 'bot' or 'group' by matching button text (e.g. 'Open Participation Guess 2', 'Refresh games') and return recent messages.",
+        "description": "Click an inline keyboard button on a message in 'bot' or 'group' by matching button text (e.g. 'Open ...', 'Refresh games') and return recent messages.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -120,7 +136,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "http_fetch",
-        "description": "Make an HTTP request (GET/POST/etc.) to read web pages, JSON APIs, or datasets referenced by a task.",
+        "description": "Make an HTTP request (GET/POST/etc.) to read web pages, JSON APIs, or endpoints referenced by a task.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -133,8 +149,20 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "http_download",
+        "description": "Download any URL (CSV, JSON, ZST, ZIP, PDF, image, binary) directly into workspace/ without truncation.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "filename": {"type": "string"},
+            },
+            "required": ["url", "filename"],
+        },
+    },
+    {
         "name": "run_python",
-        "description": "Execute Python 3 code in the isolated workspace directory to compute answers, parse data, or test solutions.",
+        "description": "Execute Python 3 code in the isolated workspace directory to compute hashes, parse data, call git/sqlite3, or test solutions.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -142,6 +170,27 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 60, "default": 30},
             },
             "required": ["code"],
+        },
+    },
+    {
+        "name": "run_shell",
+        "description": "Execute a shell command (git, sqlite3, curl, jq, unzip, etc.) inside the isolated workspace directory.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 60, "default": 30},
+            },
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "inspect_image",
+        "description": "Load an image file from workspace/ (e.g. chart, screenshot, diagram) and attach it visually for inspection.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
         },
     },
     {
@@ -194,11 +243,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "mark_game_handled",
-        "description": "Record a game's status in persistent state so it is not re-attempted unnecessarily on future 5-minute polls.",
+        "description": "Record a game's status in persistent state so it is not re-attempted unnecessarily on future polls.",
         "parameters": {
             "type": "object",
             "properties": {
-                "slug": {"type": "string", "description": "Short canonical game slug, e.g. 'split-marks-r2' or 'attendance'."},
+                "slug": {"type": "string", "description": "Short canonical game slug, e.g. 'split-marks-r2' or 'relay-d7d8c9650f'."},
                 "status": {"type": "string", "enum": ["completed", "attempted", "skipped", "in_progress"]},
                 "summary": {"type": "string"},
             },
@@ -225,39 +274,67 @@ class ToolExecutor:
         self.settings = settings
         self.bridge = bridge
         self.state = state
+        self._verified_hex: set[str] = set()
 
-    async def execute(self, name: str, args: dict[str, Any]) -> str:
+    def begin_session(self, initial_context: Any = None) -> None:
+        """Reset per-session verified hex tokens and seed from initial trigger context."""
+        self._verified_hex = set()
+        if initial_context is not None:
+            self._record_verified_hex(json.dumps(initial_context, ensure_ascii=False, default=str))
+
+    def _record_verified_hex(self, text: str) -> None:
+        self._verified_hex.update(_extract_hex_tokens(text))
+
+    async def execute(self, name: str, args: dict[str, Any]) -> ToolResult:
         try:
-            result = await self._dispatch(name, args or {})
+            res = await self._dispatch(name, args or {})
+            if isinstance(res, ToolResult):
+                return res
+            text = json.dumps(res, ensure_ascii=False, default=str)
         except Exception as exc:
-            result = {"error": f"{type(exc).__name__}: {exc}"}
-        text = json.dumps(result, ensure_ascii=False, default=str)
+            text = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
         if len(text) > 16000:
             text = text[:16000] + "... [truncated]"
-        return text
+        return ToolResult(text=text)
 
     async def _dispatch(self, name: str, args: dict[str, Any]) -> Any:
         if name == "tg_get_messages":
-            return await self.bridge.get_recent_messages(
+            msgs = await self.bridge.get_recent_messages(
                 target=args["target"],
                 limit=int(args.get("limit", 15)),
             )
+            self._record_verified_hex(json.dumps(msgs, ensure_ascii=False, default=str))
+            return msgs
 
         if name == "tg_send_message":
-            return await self.bridge.send_message(
+            text_to_send = str(args["text"])
+            hex_tokens = _extract_hex_tokens(text_to_send)
+            unverified = sorted(tok for tok in hex_tokens if tok not in self._verified_hex)
+            if unverified:
+                return {
+                    "error": (
+                        f"Refused to send unverified 32+ char hex hash(es): {unverified}. "
+                        "You MUST compute hashes using run_python or run_shell first so the exact output is observed in stdout."
+                    )
+                }
+            res = await self.bridge.send_message(
                 target=args["target"],
-                text=str(args["text"]),
+                text=text_to_send,
                 reply_to=int(args["reply_to"]) if args.get("reply_to") is not None else None,
                 wait_seconds=float(args.get("wait_seconds", 2.5)),
             )
+            self._record_verified_hex(json.dumps(res, ensure_ascii=False, default=str))
+            return res
 
         if name == "tg_click_button":
-            return await self.bridge.click_button(
+            res = await self.bridge.click_button(
                 target=args["target"],
                 message_id=int(args["message_id"]),
                 button_text=str(args["button_text"]),
                 wait_seconds=float(args.get("wait_seconds", 2.5)),
             )
+            self._record_verified_hex(json.dumps(res, ensure_ascii=False, default=str))
+            return res
 
         if name == "tg_download_attachment":
             return await self.bridge.download_attachment(
@@ -274,8 +351,9 @@ class ToolExecutor:
             async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
                 resp = await client.request(method, url, headers=headers, content=body)
                 content = resp.text
+                self._record_verified_hex(content)
                 if len(content) > 12000:
-                    content = content[:12000] + "\n... [truncated]"
+                    content = content[:12000] + "\n... [truncated — use http_download to save full file]"
                 return {
                     "status_code": resp.status_code,
                     "url": str(resp.url),
@@ -283,9 +361,22 @@ class ToolExecutor:
                     "body": content,
                 }
 
+        if name == "http_download":
+            url = str(args["url"])
+            dest = _resolve_workspace_path(self.settings.workspace_dir, str(args["filename"]))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            async with httpx.AsyncClient(follow_redirects=True, timeout=45.0) as client:
+                resp = await client.get(url, headers={"User-Agent": "tds-p2-agent/0.1"})
+                resp.raise_for_status()
+                dest.write_bytes(resp.content)
+            return {
+                "saved_path": str(dest.relative_to(self.settings.workspace_dir)),
+                "bytes": len(resp.content),
+                "content_type": resp.headers.get("content-type"),
+            }
+
         if name == "run_python":
             code = str(args["code"])
-            # Prevent obvious attempts to read .env or Telegram session files.
             lowered = code.lower()
             if ".session" in lowered or ".env" in lowered:
                 return {"error": "Access to .env and .session files is blocked."}
@@ -310,20 +401,62 @@ class ToolExecutor:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                try:
-                    stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-                except asyncio.TimeoutError:
-                    proc.kill()
-                    await proc.communicate()
-                    return {"error": f"Python execution timed out after {timeout}s"}
-
-                return {
-                    "returncode": proc.returncode,
-                    "stdout": stdout_b.decode("utf-8", errors="replace")[:8000],
-                    "stderr": stderr_b.decode("utf-8", errors="replace")[:4000],
-                }
+                return await self._collect_process(proc, timeout)
             finally:
                 script_path.unlink(missing_ok=True)
+
+        if name == "run_shell":
+            command = str(args["command"])
+            lowered = command.lower()
+            if ".session" in lowered or ".env" in lowered:
+                return {"error": "Access to .env and .session files is blocked."}
+
+            timeout = min(max(int(args.get("timeout_seconds", 30)), 1), 60)
+            if os.name == "nt":
+                proc = await asyncio.create_subprocess_exec(
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    command,
+                    cwd=str(self.settings.workspace_dir),
+                    env=_sanitized_env(),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            else:
+                proc = await asyncio.create_subprocess_exec(
+                    "/bin/sh",
+                    "-c",
+                    command,
+                    cwd=str(self.settings.workspace_dir),
+                    env=_sanitized_env(),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            return await self._collect_process(proc, timeout)
+
+        if name == "inspect_image":
+            target = _resolve_workspace_path(self.settings.workspace_dir, str(args["path"]))
+            if not target.exists():
+                raise FileNotFoundError(f"Image not found: {args['path']}")
+            raw = target.read_bytes()
+            try:
+                from PIL import Image
+
+                with Image.open(io.BytesIO(raw)) as img:
+                    buf = io.BytesIO()
+                    img.convert("RGB").save(buf, format="PNG")
+                    png_bytes = buf.getvalue()
+                    dims = {"width": img.width, "height": img.height}
+            except Exception:
+                png_bytes = raw
+                dims = {}
+            meta = {"path": str(target.relative_to(self.settings.workspace_dir)), "bytes": len(png_bytes), **dims}
+            return ToolResult(
+                text=json.dumps(meta),
+                image_b64=base64.b64encode(png_bytes).decode("ascii"),
+                image_caption=f"Workspace image: {meta['path']}",
+            )
 
         if name == "workspace_list":
             ws = self.settings.workspace_dir
@@ -332,7 +465,9 @@ class ToolExecutor:
 
         if name == "workspace_read":
             target = _resolve_workspace_path(self.settings.workspace_dir, str(args["path"]))
-            return {"path": str(target.name), "content": target.read_text(encoding="utf-8")[:12000]}
+            content = target.read_text(encoding="utf-8")[:12000]
+            self._record_verified_hex(content)
+            return {"path": str(target.name), "content": content}
 
         if name == "workspace_write":
             target = _resolve_workspace_path(self.settings.workspace_dir, str(args["path"]))
@@ -369,3 +504,20 @@ class ToolExecutor:
             return compute_split_marks_round(int(round_num), self.settings.student_name)
 
         raise ValueError(f"Unknown tool: {name}")
+
+    async def _collect_process(self, proc: asyncio.subprocess.Process, timeout: int) -> dict[str, Any]:
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            return {"error": f"Execution timed out after {timeout}s"}
+
+        stdout = stdout_b.decode("utf-8", errors="replace")[:8000]
+        stderr = stderr_b.decode("utf-8", errors="replace")[:4000]
+        self._record_verified_hex(stdout)
+        return {
+            "returncode": proc.returncode,
+            "stdout": stdout,
+            "stderr": stderr,
+        }
