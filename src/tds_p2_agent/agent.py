@@ -45,10 +45,11 @@ Handled Games: {handled}
 2. Check if there is an actionable, unhandled game, a `/test_agent` challenge, or a group task (`Split the Marks`, etc.).
    - If all listed games are already `Completed`, `Graded`, or `Attempted` (and no new round or test challenge is open), do NOT modify or re-submit them; simply call `mark_game_handled` if not yet recorded and report `NO_ACTION_NEEDED`.
 3. To open a game from `/games`, click its inline button (`tg_click_button`) or send `/open <slug>`.
-4. Read the full question, any linked URLs (`http_fetch`), and any attachments (`tg_download_attachment`). Use `run_python` whenever computation, parsing, encoding, or verification is helpful.
-5. Submit the answer in the exact place and format requested (DM vs `group`, and `reply_to` the bot's message ID when requested).
-6. ALWAYS check the bot's response after submitting. If the bot rejects the answer or notes an error and retries are permitted, fix it and retry.
-7. Once confirmed, call `mark_game_handled` (and `state_set` if a Split the Marks round completed) and return a concise summary of what happened.
+4. Read the full question, any linked URLs (`http_fetch`), and any attachments (`tg_download_attachment`). You MUST use `run_python` to compute and verify any hash, git command, calculation, or data parsing — NEVER invent or guess computed values or hashes.
+5. For group tasks requiring all 3 members (Rishab, Kartik, Varshini): NEVER fabricate a teammate's input or guess missing fragments. If a teammate hasn't posted their real input in `group` yet, ask once if needed, mark `in_progress`, and STOP to wait for their message.
+6. Submit ONLY the exact format requested (no conversational prefix) in the exact place requested (DM vs `group`, and `reply_to` the bot's message ID when requested).
+7. ALWAYS check the bot's response after submitting. If the bot rejects the answer, diagnose the actual cause with `run_python` rather than repeating or guessing similar inputs (max 3 attempts).
+8. Once confirmed (or if waiting on a teammate), call `mark_game_handled` (and `state_set` if a Split the Marks round completed) and return a concise summary of what happened.
 """
 
 

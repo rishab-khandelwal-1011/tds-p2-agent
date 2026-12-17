@@ -265,7 +265,7 @@ class TelegramBridge:
     async def poll_games_menu(self) -> list[dict[str, Any]]:
         """Refresh the existing /games menu in-place without sending a new /games message, falling back to /games only when needed."""
         bot = self._resolve_target("bot")
-        recent_raw = await self.client.get_messages(bot, limit=25)
+        recent_raw = await self.client.get_messages(bot, limit=50)
 
         for label in ("Refresh games", "Back to games"):
             for msg in recent_raw:

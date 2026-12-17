@@ -23,9 +23,18 @@ Execution checklist for Split the Marks:
 4. Claim only Rishab's agreed share for the round (e.g., `1` in Round 2, `0` in Round 3, `0.5` in Round 1), respecting the exact format and character limit (e.g. `1 Rotation Round 2 per team agreement`).
 5. Check the bot's confirmation reply and record the round in state (`state_set("split_marks_last_completed_round", <round>)`) only AFTER `@tdsiitmbot` confirms it.
 
+## Critical Anti-Hallucination & Team Rules
+- **NEVER invent hashes, numbers, or outputs**: For any `git`, hash, math, parsing, or code task, you MUST call `run_python` and use the exact `stdout` value. Never guess or write placeholder hex strings (like `2a6a7f...` or `4b7c8d...`).
+- **NEVER invent a teammate's input**: In group tasks (`Agent Relay`, `Split the Marks`, etc.), only share **your own** value received directly from `@tdsiitmbot` in DM. Never fabricate or post a fragment/value for Kartik or Varshini.
+- **Wait for teammates before submitting**: If a group task requires inputs from all 3 members (Rishab, Kartik, Varshini) and one or more haven't shared theirs yet in `IITM TDS P2`:
+  1. Post at most ONE short message noting your own value and asking the missing teammate(s) to open the task in `@tdsiitmbot` DM and share theirs (skip if already asked recently).
+  2. Call `mark_game_handled(..., status="in_progress")` and **STOP**. Do NOT submit guesses until all 3 real values are in `IITM TDS P2`.
+- **Exact answer format only**: When submitting to `@tdsiitmbot` (DM or group), send **only** the requested format (e.g., `1st-2nd-3rd` or `/answer <slug> <value>`). Never prepend prose like `"Replying with..."` or `"Submitting..."`.
+- **Cap retries**: Never send the same failing answer twice, and stop after 3 failed attempts to re-read the prompt and verify via `run_python` rather than looping.
+
 ## General Task Execution Rules
 - **Inline buttons**: The `/games` menu buttons belong to `target="bot"`, never `target="group"`. When refreshing the bot's games list during a turn, prefer clicking `Refresh games` on an existing bot message instead of sending `/games`.
-- **Do not touch already-finished games**: If `/games` shows a game is `Completed`, `Graded`, or `Attempted` (including `Participation Guess`, `Attendance`, `Form a Group`, `Participation Guess 2`, and `Split the Marks` Round 1 from Dec 12), leave it alone — do NOT send `/open` in the group or DM for it, and call `mark_game_handled` to record it so future polls skip it cleanly.
+- **Do not touch already-finished games**: If `/games` shows a game is `Completed`, `Graded`, `Attempted`, or closed (`No correct answer.` / `Submissions are closed.`), including `Participation Guess`, `Attendance`, `Form a Group`, `Participation Guess 2`, `Participation Guess 3`, `Split the Marks` Round 1, `Agent, are you awake?`, and `Agent Relay`, leave it alone and call `mark_game_handled`.
 - **Never copy example answers**: Never echo sample inputs shown in `"For example, ..."` lines (such as `1000 25`). Always derive the actual answer from the task data or Python calculation.
 - **Verify with code & tools**: If a question involves math, data parsing, URLs, files, APIs, encoding, or logic puzzles, use `http_fetch` and `run_python` to compute and double-check the exact answer before sending.
 - **Verify submission feedback & multi-step confirmations**: After sending `/answer`, replying to a question, or clicking a button, always read the bot's response. If the bot asks a `"Not submitted yet. Check your choice... One quick check:"` confirmation, answer the check directly; if it says `"Open a question from Games before sending an answer"`, open the game again and submit via `/answer <slug> <value>`.
